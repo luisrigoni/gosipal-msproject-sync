@@ -56,13 +56,13 @@ jobs:
           $app = Join-Path $vdir 'GoSipalSync.exe.manifest'
           $dep = Join-Path $pwd 'site/GoSipalSync.application'
 
-          & $mage -New Application -ToFile $app -Name "Go! Sipal - Sync App" -Version $ver -Processor msil `
+          & $mage -New Application -ToFile $app -Name "GoSipalSync" -Version $ver -Processor msil `
                   -FromDirectory $vdir -TrustLevel FullTrust -Algorithm sha256RSA
           if ($LASTEXITCODE -ne 0) { throw "mage (application) falhou" }
           & $mage -Sign $app -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do application manifest falhou" }
 
-          & $mage -New Deployment -ToFile $dep -Name "Go! Sipal - Sync App" -Version $ver -Processor msil `
+          & $mage -New Deployment -ToFile $dep -Name "GoSipalSync" -Version $ver -Processor msil `
                   -AppManifest $app -AppCodeBase "$site/app/v1.0.$n/GoSipalSync.exe.manifest" `
                   -Install true -Publisher "Sipal" -ProviderUrl "$site/GoSipalSync.application" `
                   -Algorithm sha256RSA
@@ -70,9 +70,13 @@ jobs:
           & $mage -Sign $dep -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
 
+          $asm = [Reflection.Assembly]::LoadFile((Join-Path $vdir 'GoSipalSync.exe'))
+          $k = $null; $mach = $null
+          $asm.ManifestModule.GetPEKind([ref]$k, [ref]$mach)
+          $peInfo = "PEKind=$k Machine=$mach ProcArch=$($asm.GetName().ProcessorArchitecture)"
           $exeId = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $vdir 'GoSipalSync.exe')).FullName
           $files = (Get-ChildItem $vdir | ForEach-Object { "$($_.Name) $($_.Length)" }) -join "`n"
-          $txt = "EXE: $exeId`n`nARQUIVOS:`n$files`n`nAPP MANIFEST:`n" + (Get-Content $app -Raw) + "`n`nDEPLOYMENT:`n" + (Get-Content $dep -Raw)
+          $txt = "EXE: $exeId`n$peInfo`n`nARQUIVOS:`n$files`n`nAPP MANIFEST:`n" + (Get-Content $app -Raw) + "`n`nDEPLOYMENT:`n" + (Get-Content $dep -Raw)
           Set-Content -Path (Join-Path $pwd 'site/diag.html') -Value ("<html><body><pre>" + [System.Net.WebUtility]::HtmlEncode($txt) + "</pre></body></html>") -Encoding UTF8
 
           Remove-Item $cert -Force
