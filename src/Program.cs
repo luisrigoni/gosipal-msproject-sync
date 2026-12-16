@@ -79,8 +79,8 @@ namespace GoSipalSync
 
         static string AppVersion()
         {
-            Version v;
-            if (!Version.TryParse(Application.ProductVersion, out v)) return Protocol;
+            // ProductVersion vem com "+<hash do commit>" (SourceLink) e não passa no Version.TryParse
+            Version v = Assembly.GetExecutingAssembly().GetName().Version;
             return v.Major + "." + v.Minor + "." + v.Build;
         }
 

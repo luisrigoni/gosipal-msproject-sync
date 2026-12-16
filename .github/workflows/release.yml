@@ -73,6 +73,10 @@ jobs:
           $xd.Load($dep)
           $desc = $xd.GetElementsByTagName('description')[0]
           $desc.SetAttribute('product', 'urn:schemas-microsoft-com:asm.v2', "Go! Sipal - Sync App (1.0.$n)")
+          # atualiza antes de abrir (o padrão do mage só baixa em segundo plano e aplica na próxima abertura)
+          $upd = $xd.GetElementsByTagName('update')[0]
+          $upd.RemoveAll()
+          $upd.AppendChild($xd.CreateElement('beforeApplicationStartup', $upd.NamespaceURI)) | Out-Null
           $xd.Save($dep)
           & $mage -Sign $dep -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
