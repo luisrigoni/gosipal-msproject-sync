@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Go! Sipal - Cronograma no MS Project
 // @namespace    go.sipal.com.br
-// @version      1.3.0
+// @version      1.4.0
 // @description  Abre o cronograma no MS Project e importa as edições, com revisão antes de gravar
 // @match        https://go.sipal.com.br/*
 // @grant        GM_xmlhttpRequest
@@ -404,44 +404,6 @@ ${resources}
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   }
 
-  /* ---------- macro do Project (VBA) ---------- */
-  const MACRO = [
-    "' Go! Sipal - integracao com o cronograma (v1.2.0)",
-    "Private Function Prancheta() As Object",
-    "  Set Prancheta = CreateObject(\"new:{1C3B4210-F441-11CE-B9EA-00AA006B1A69}\")",
-    "End Function",
-    "",
-    "Public Sub AbrirDoGo()",
-    "  Dim d As Object, s As String",
-    "  Set d = Prancheta()",
-    "  d.GetFromClipboard",
-    "  s = d.GetText",
-    "  If InStr(s, \"<Project\") = 0 Or InStr(s, \"ID GoSipal\") = 0 Then",
-    "    MsgBox \"A area de transferencia nao tem um cronograma do Go! Sipal. Use 'Copiar p/ Project' na pagina.\", vbExclamation",
-    "    Exit Sub",
-    "  End If",
-    "  Application.OpenXML s",
-    "End Sub",
-    "",
-    "Public Sub DevolverAoGo()",
-    "  Dim tmp As String, st As Object, s As String, d As Object",
-    "  tmp = Environ(\"TEMP\") & \"\\gosipal-\" & Format(Now, \"yyyymmddhhnnss\") & \".xml\"",
-    "  FileSaveAs Name:=tmp, Format:=pjXML",
-    "  Set st = CreateObject(\"ADODB.Stream\")",
-    "  st.Type = 2",
-    "  st.Charset = \"utf-8\"",
-    "  st.Open",
-    "  st.LoadFromFile tmp",
-    "  s = st.ReadText",
-    "  st.Close",
-    "  Kill tmp",
-    "  Set d = Prancheta()",
-    "  d.SetText s",
-    "  d.PutInClipboard",
-    "  MsgBox \"Copiado. Volte ao Go! Sipal e clique em 'Colar do Project'.\", vbInformation",
-    "End Sub",
-  ].join('\r\n');
-
   /* ---------- interface ---------- */
   let toastEl, toastTimer;
   function el(tagName, props = {}, ...children) {
@@ -460,19 +422,9 @@ ${resources}
   };
   const guard = fn => async () => { try { await fn(); } catch (e) { say('⚠ ' + e.message); } };
 
-  async function copyText(text) {
-    try { await navigator.clipboard.writeText(text); }
-    catch (e) {
-      const ta = el('textarea', { value: text, style: 'position:fixed;opacity:0' });
-      document.body.append(ta); ta.select();
-      const ok = document.execCommand('copy'); ta.remove();
-      if (!ok) throw new Error('Não consegui copiar para a área de transferência.');
-    }
-  }
-
   async function review(c, editedXml) {
     const s = load(c);
-    if (!s) throw new Error('Não há exportação registrada neste navegador. Use "Abrir no Project" ou "Copiar p/ Project" primeiro.');
+    if (!s) throw new Error('Não há exportação registrada neste navegador. Use "Abrir no Project" primeiro.');
     const sched = await api(`${c}/schedule`);
     const result = diff(s.xml, editedXml, sched.data, s.people);
     if (!result.changes.length) return say('Nenhuma alteração para importar.');
@@ -517,7 +469,7 @@ ${resources}
           el('li', { textContent: 'Clique em "Baixar instalador" e abra o arquivo GoSipalSync.application (no Edge, o próprio navegador abre o instalador).' }),
           el('li', { textContent: 'Confirme a instalação. O app fica na bandeja do Windows e inicia com o Windows.' }),
           el('li', { textContent: 'Volte aqui e clique em "Abrir no Project".' })),
-        el('p', { textContent: 'O certificado é autoassinado: o Windows/antivírus pode mostrar um aviso de editor desconhecido. Se bloquear, use "Copiar p/ Project" (macro), que não instala nada.', style: 'color:#94a3b8;margin-bottom:10px' }),
+        el('p', { textContent: 'O certificado é autoassinado: o Windows/antivírus pode mostrar um aviso de editor desconhecido. Se o antivírus bloquear, peça à TI para liberar o app.', style: 'color:#94a3b8;margin-bottom:10px' }),
         el('div', { style: 'display:flex;gap:8px;justify-content:flex-end' }, button('Fechar', () => dlg.remove()),
           button('Baixar instalador', () => { window.open(INSTALL_URL, '_blank'); }, true))));
     document.body.append(dlg);
@@ -556,44 +508,6 @@ ${resources}
     watch(c, id);
   }
 
-  /* --- caminho 2: macro + área de transferência (sem instalar nada) --- */
-  async function copyToProject() {
-    const c = code();
-    await copyText(await exportSchedule(c));
-    say('Copiado. No Project, clique em "Abrir do Go!" (macro).');
-  }
-  async function pasteFromProject() {
-    const c = code();
-    let text = '';
-    try { text = await navigator.clipboard.readText(); } catch (e) { /* cai na caixa de colagem */ }
-    if (text.includes('<Project')) return review(c, text);
-    const area = el('textarea', { placeholder: 'Ctrl+V aqui', style: 'width:100%;height:120px;background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:6px' });
-    const dlg = el('div', { style: 'position:fixed;inset:0;z-index:100000;background:#000a;display:flex;align-items:center;justify-content:center' },
-      el('div', { style: 'background:#0f172a;color:#e2e8f0;border-radius:10px;padding:16px;width:min(520px,94vw);font-size:13px' },
-        el('p', { textContent: 'Não consegui ler a área de transferência. Cole aqui o conteúdo copiado pelo Project ("Devolver ao Go!").', style: 'margin-bottom:8px' }), area,
-        el('div', { style: 'display:flex;gap:8px;justify-content:flex-end;margin-top:10px' }, button('Cancelar', () => dlg.remove()),
-          button('Continuar', guard(async () => {
-            if (!area.value.includes('<Project')) throw new Error('O texto colado não é um cronograma do Project.');
-            dlg.remove(); await review(c, area.value);
-          }), true))));
-    document.body.append(dlg);
-    area.focus();
-  }
-  function macroDialog() {
-    const dlg = el('div', { style: 'position:fixed;inset:0;z-index:100000;background:#000a;display:flex;align-items:center;justify-content:center' },
-      el('div', { style: 'background:#0f172a;color:#e2e8f0;border-radius:10px;padding:16px;width:min(560px,94vw);font-size:13px;line-height:1.5' },
-        el('h3', { textContent: 'Instalar a macro no MS Project (uma vez)', style: 'font-size:16px;margin-bottom:8px' }),
-        el('ol', { style: 'padding-left:18px;margin-bottom:10px' },
-          el('li', { textContent: 'Clique em "Copiar macro" abaixo.' }),
-          el('li', { textContent: 'No Project, tecle Alt+F11. No painel esquerdo, selecione "Project (Global.MPT)" → menu Inserir → Módulo.' }),
-          el('li', { textContent: 'Cole (Ctrl+V) no módulo e feche o editor.' }),
-          el('li', { textContent: 'Arquivo → Opções → Barra de Ferramentas de Acesso Rápido → "Macros": adicione AbrirDoGo e DevolverAoGo.' }),
-          el('li', { textContent: 'Uso: Copiar p/ Project (página) → Abrir do Go! (Project) → edite → Devolver ao Go! (Project) → Colar do Project (página).' })),
-        el('p', { textContent: 'Se o Project bloquear macros, a política de segurança da empresa está impedindo. "Devolver ao Go!" salva uma cópia XML temporária, e o projeto aberto passa a apontar para ela; feche sem salvar.', style: 'color:#94a3b8;margin-bottom:10px' }),
-        el('div', { style: 'display:flex;gap:8px;justify-content:flex-end' }, button('Fechar', () => dlg.remove()),
-          button('Copiar macro', guard(async () => { await copyText(MACRO); say('Macro copiada.'); }), true))));
-    document.body.append(dlg);
-  }
   const undo = async () => {
     const c = code(), backup = localStorage.getItem('tm-msp-backup:' + c);
     if (!backup) throw new Error('Não há backup deste projeto.');
@@ -616,7 +530,7 @@ ${resources}
     const m = el('div', { className: 'bg-gray-900 border border-white/10 rounded-lg p-1 flex flex-col gap-1',
       style: `position:fixed;z-index:100000;top:${r.bottom + 4}px;right:${innerWidth - r.right}px` });
     m.dataset.tmMspMenu = '1';
-    for (const [t, f] of [['⬇ Instalar Sync App', installDialog], ['🧩 Instalar macro no Project', macroDialog], ['↺ Desfazer última importação', guard(undo)]]) {
+    for (const [t, f] of [['📂 Abrir no Project', guard(openInProject)], ['⬇ Instalar Sync App', installDialog], ['↺ Desfazer última importação', guard(undo)]]) {
       m.append(el('button', { textContent: t, className: CLS + ' text-left', onclick: () => { m.remove(); f(); } }));
     }
     document.body.append(m);
@@ -629,10 +543,8 @@ ${resources}
     const full = on && [...document.querySelectorAll('button')].find(b => /Tela cheia/.test(b.textContent));
     if (!full) return document.querySelectorAll('[data-tm-msp]').forEach(e => e.remove());
     if (full.parentElement.querySelector('[data-tm-msp]')) return;
-    const more = native('⋯ Project', 'Instalar Sync App ou macro; desfazer importação', async () => menu(more));
-    full.after(native('📂 Abrir no Project', 'Abre o cronograma no MS Project (Sync App) e importa as edições ao fechar', openInProject),
-      native('📊 Copiar p/ Project', 'Alternativa sem instalar app: copia o cronograma para a macro Abrir do Go!', copyToProject),
-      native('📥 Colar do Project', 'Importa as edições copiadas pela macro Devolver ao Go!', pasteFromProject), more);
+    const more = native('⋯ Project', 'Abrir no MS Project, instalar o Sync App, desfazer importação', async () => menu(more));
+    full.after(more);
     // retoma a espera de uma sessão aberta antes de recarregar a página
     const id = localStorage.getItem(pendKey(c));
     if (id && !resumed.has(c)) { resumed.add(c); watch(c, id); }
