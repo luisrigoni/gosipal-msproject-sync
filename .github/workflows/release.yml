@@ -70,10 +70,13 @@ jobs:
           & $mage -Sign $dep -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
 
-          $asm = [Reflection.Assembly]::LoadFile((Join-Path $vdir 'GoSipalSync.exe'))
-          $k = $null; $mach = $null
-          $asm.ManifestModule.GetPEKind([ref]$k, [ref]$mach)
-          $peInfo = "PEKind=$k Machine=$mach ProcArch=$($asm.GetName().ProcessorArchitecture)"
+          try {
+            $asm = [Reflection.Assembly]::LoadFile((Join-Path $vdir 'GoSipalSync.exe'))
+            $k = [Reflection.PortableExecutableKinds]::NotAPortableExecutableImage
+            $mach = [Reflection.ImageFileMachine]::I386
+            $asm.ManifestModule.GetPEKind([ref]$k, [ref]$mach)
+            $peInfo = "PEKind=$k Machine=$mach ProcArch=$($asm.GetName().ProcessorArchitecture)"
+          } catch { $peInfo = "PEKind falhou: $($_.Exception.Message)" }
           $exeId = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $vdir 'GoSipalSync.exe')).FullName
           $files = (Get-ChildItem $vdir | ForEach-Object { "$($_.Name) $($_.Length)" }) -join "`n"
           $txt = "EXE: $exeId`n$peInfo`n`nARQUIVOS:`n$files`n`nAPP MANIFEST:`n" + (Get-Content $app -Raw) + "`n`nDEPLOYMENT:`n" + (Get-Content $dep -Raw)
