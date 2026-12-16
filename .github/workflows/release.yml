@@ -70,10 +70,10 @@ jobs:
           & $mage -Sign $dep -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
 
-          Write-Host "--- diagnóstico de identidade ---"
-          Select-String -Path $app -Pattern 'assemblyIdentity|dependentAssembly|entryPoint' | ForEach-Object { $_.Line.Trim() }
-          [Reflection.AssemblyName]::GetAssemblyName((Join-Path $vdir 'GoSipalSync.exe')).FullName
-          Get-ChildItem $vdir | Format-Table Name, Length
+          $exeId = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $vdir 'GoSipalSync.exe')).FullName
+          $files = (Get-ChildItem $vdir | ForEach-Object { "$($_.Name) $($_.Length)" }) -join "`n"
+          $txt = "EXE: $exeId`n`nARQUIVOS:`n$files`n`nAPP MANIFEST:`n" + (Get-Content $app -Raw) + "`n`nDEPLOYMENT:`n" + (Get-Content $dep -Raw)
+          Set-Content -Path (Join-Path $pwd 'site/diag.html') -Value ("<html><body><pre>" + [System.Net.WebUtility]::HtmlEncode($txt) + "</pre></body></html>") -Encoding UTF8
 
           Remove-Item $cert -Force
           Get-ChildItem site -Recurse -File | Format-Table FullName, Length
