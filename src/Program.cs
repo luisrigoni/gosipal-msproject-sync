@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -35,7 +36,7 @@ namespace GoSipalSync
         class Session
         {
             public string Dir, Mpp, State = "aberto", Message = "";
-            public dynamic App;
+            public object App;
             public DateTime Stamp;
             public DateTime Created = DateTime.UtcNow;
             public bool Changed, Delivered;
@@ -253,26 +254,85 @@ namespace GoSipalSync
         }
 
         // ---------- MS Project (COM) ----------
-        static dynamic GetApp()
+        // O binder "dynamic" do C# recebe E_NOTIMPL (0x80004001) do Project em qualquer chamada.
+        // Por isso tudo passa por IDispatch direto (InvokeMember), que funciona.
+        const BindingFlags GetF = BindingFlags.GetProperty, SetF = BindingFlags.SetProperty,
+            CallF = BindingFlags.InvokeMethod | BindingFlags.GetProperty;
+
+        static object Get(object o, string name, params object[] args)
+        { return o.GetType().InvokeMember(name, GetF, null, o, args); }
+
+        static void Set(object o, string name, object value)
+        { o.GetType().InvokeMember(name, SetF, null, o, new[] { value }); }
+
+        static object Call(object o, string name, params object[] args)
+        { return o.GetType().InvokeMember(name, CallF, null, o, args); }
+
+        // Argumentos nomeados: names[i] corresponde a args[i].
+        static object CallNamed(object o, string name, object[] args, string[] names)
+        { return o.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, o, args, null, null, names); }
+
+        static object ActiveApp()
+        {
+            try { return System.Runtime.InteropServices.Marshal.GetActiveObject("MSProject.Application"); }
+            catch { return null; }
+        }
+
+        static object GetApp()
         {
             Type t = Type.GetTypeFromProgID("MSProject.Application");
             if (t == null) throw new Exception("MS Project não está instalado.");
-            dynamic app = null;
-            // prefere o Project já aberto; só cria uma instância nova se não houver
-            try { app = System.Runtime.InteropServices.Marshal.GetActiveObject("MSProject.Application"); } catch { }
+            // prefere o Project já aberto, mas só se ele responder (a entrada na ROT pode ser de um processo morto)
+            object app = ActiveApp();
+            if (app != null && !WaitReady(app, TimeSpan.FromSeconds(3))) app = null;
             if (app == null)
             {
                 try { app = Activator.CreateInstance(t); }
                 catch (Exception ex) { throw new Exception("criar instância COM: " + Describe(ex)); }
+                string err;
+                if (!WaitReady(app, TimeSpan.FromSeconds(60), out err)) throw new Exception("o Project não respondeu após iniciar: " + err);
             }
-            try { app.Visible = true; } catch { } // algumas versões não aceitam; a janela já abre sozinha
+            try { Set(app, "Visible", true); } catch { } // algumas versões não aceitam; a janela já abre sozinha
             return app;
         }
 
-        static void SaveAs(dynamic app, string path, string format)
+        // Lê propriedades simples até o Project responder (ele rejeita chamadas enquanto inicia).
+        static bool WaitReady(object app, TimeSpan limit)
         {
-            object m = Type.Missing;
-            app.FileSaveAs(path, m, m, m, m, m, m, m, m, format);
+            string err;
+            return WaitReady(app, limit, out err);
+        }
+
+        static bool WaitReady(object app, TimeSpan limit, out string err)
+        {
+            var until = DateTime.UtcNow + limit;
+            while (true)
+            {
+                try { Get(app, "Version"); ProjectCount(app); err = null; return true; }
+                catch (Exception ex)
+                {
+                    err = Describe(ex);
+                    if (IsDead(ex) || DateTime.UtcNow > until) return false;
+                    Thread.Sleep(500);
+                }
+            }
+        }
+
+        static int ProjectCount(object app)
+        { return Convert.ToInt32(Get(Get(app, "Projects"), "Count")); }
+
+        // RPC_S_SERVER_UNAVAILABLE, RPC_E_DISCONNECTED, RPC_S_CALL_FAILED: o processo do Project sumiu.
+        static bool IsDead(Exception ex)
+        {
+            Exception b = ex;
+            while (b.InnerException != null) b = b.InnerException;
+            uint hr = (uint)b.HResult;
+            return hr == 0x800706BA || hr == 0x80010108 || hr == 0x800706BE;
+        }
+
+        static void SaveAs(object app, string path, string format)
+        {
+            CallNamed(app, "FileSaveAs", new object[] { path, format }, new[] { "Name", "FormatID" });
         }
 
         static string Describe(Exception ex)
@@ -280,6 +340,17 @@ namespace GoSipalSync
             Exception b = ex;
             while (b.InnerException != null) b = b.InnerException;
             return b.GetType().Name + " 0x" + b.HResult.ToString("X8") + " " + b.Message;
+        }
+
+        // Desliga os alertas durante a ação: sem isso o Project abre o "Assistente para importação"
+        // ao abrir XML e a chamada COM fica presa esperando o usuário.
+        static void Silent(object app, Action action)
+        {
+            object alerts = true;
+            try { alerts = Get(app, "DisplayAlerts"); } catch { }
+            try { Set(app, "DisplayAlerts", false); } catch { }
+            try { action(); }
+            finally { try { Set(app, "DisplayAlerts", alerts); } catch { } }
         }
 
         static string OpenSession(string xml)
@@ -290,45 +361,17 @@ namespace GoSipalSync
             string input = Path.Combine(dir, "entrada.xml");
             string mpp = Path.Combine(dir, "cronograma-" + id.Substring(0, 6) + ".mpp");
             File.WriteAllText(input, xml, new UTF8Encoding(false));
-            dynamic app;
+            object app;
             try { app = GetApp(); }
             catch (Exception ex) { throw new Exception("iniciar o Project: " + Describe(ex)); }
-            var errs = new System.Collections.Generic.List<string>();
-            bool opened = false;
-            try { app.FileOpenEx(Name: input, FormatID: "MSProject.XML"); opened = true; }
-            catch (Exception ex) { errs.Add("FileOpenEx(XML): " + Describe(ex)); }
-            if (!opened)
+            Silent(app, () =>
             {
-                try { app.FileOpenEx(input); opened = true; }
-                catch (Exception ex) { errs.Add("FileOpenEx: " + Describe(ex)); }
-            }
-            if (!opened)
-            {
-                try { app.FileOpen(input); opened = true; }
-                catch (Exception ex) { errs.Add("FileOpen: " + Describe(ex)); }
-            }
-            if (!opened)
-            {
-                // IDispatch direto, sem o binder dinâmico
-                try
-                {
-                    ((object)app).GetType().InvokeMember("FileOpenEx",
-                        System.Reflection.BindingFlags.InvokeMethod, null, (object)app,
-                        new object[] { input, "MSProject.XML" }, null, null, new[] { "Name", "FormatID" });
-                    opened = true;
-                }
-                catch (Exception ex) { errs.Add("IDispatch: " + Describe(ex)); }
-            }
-            if (!opened)
-            {
-                string probe;
-                try { probe = "Project " + (string)app.Version + " build " + (string)app.Build + ", Projects=" + (int)app.Projects.Count; }
-                catch (Exception ex) { probe = "sonda: " + Describe(ex); }
-                errs.Add(probe);
-            }
-            if (!opened) throw new Exception("abrir o XML no Project falhou. " + string.Join(" | ", errs));
-            try { SaveAs(app, mpp, "MSProject.MPP"); }
-            catch (Exception ex) { throw new Exception("salvar o .mpp: " + Describe(ex)); }
+                // Merge=0 (pjDoNotMerge): "como um novo projeto"
+                try { CallNamed(app, "FileOpenEx", new object[] { input, false, 0, "MSProject.XML" }, new[] { "Name", "ReadOnly", "Merge", "FormatID" }); }
+                catch (Exception ex) { throw new Exception("abrir o XML no Project: " + Describe(ex)); }
+                try { SaveAs(app, mpp, "MSProject.MPP"); }
+                catch (Exception ex) { throw new Exception("salvar o .mpp: " + Describe(ex)); }
+            });
             Sessions[id] = new Session { Dir = dir, Mpp = mpp, App = app, Stamp = File.GetLastWriteTimeUtc(mpp) };
             return id;
         }
@@ -336,14 +379,26 @@ namespace GoSipalSync
         static bool IsOpen(Session s)
         {
             if (Process.GetProcessesByName("WINPROJ").Length == 0) return false;
-            try
+            for (int attempt = 0; ; attempt++)
             {
-                int n = s.App.Projects.Count;
-                for (int i = 1; i <= n; i++)
-                    if (string.Equals((string)s.App.Projects.Item(i).FullName, s.Mpp, StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
+                try
+                {
+                    object projects = Get(s.App, "Projects");
+                    int n = Convert.ToInt32(Get(projects, "Count"));
+                    for (int i = 1; i <= n; i++)
+                        if (string.Equals((string)Get(Call(projects, "Item", i), "FullName"), s.Mpp, StringComparison.OrdinalIgnoreCase)) return true;
+                    return false;
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDead(ex)) return true; // Project ocupado (célula em edição ou caixa de diálogo)
+                    if (attempt > 0) return false;
+                    // a instância guardada morreu, mas há outro WINPROJ: consulta o que estiver ativo (sem criar um novo)
+                    object active = ActiveApp();
+                    if (active == null || !WaitReady(active, TimeSpan.FromSeconds(3))) return false;
+                    s.App = active;
+                }
             }
-            catch { return true; } // Project ocupado (célula em edição ou caixa de diálogo)
         }
 
         static void Update(Session s)
@@ -354,22 +409,19 @@ namespace GoSipalSync
             {
                 try
                 {
-                    dynamic app = GetApp();
-                    object alerts = app.DisplayAlerts;
-                    app.DisplayAlerts = false;
-                    try
+                    object app = GetApp();
+                    Silent(app, () =>
                     {
-                        app.FileOpenEx(s.Mpp, true);
+                        CallNamed(app, "FileOpenEx", new object[] { s.Mpp, true }, new[] { "Name", "ReadOnly" });
                         SaveAs(app, Path.Combine(s.Dir, "saida.xml"), "MSProject.XML");
-                        app.FileCloseEx(0);
-                    }
-                    finally { app.DisplayAlerts = alerts; }
-                    if (app.Projects.Count == 0) app.Quit(0);
+                        Call(app, "FileCloseEx", 0);
+                    });
+                    if (ProjectCount(app) == 0) Call(app, "Quit", 0);
                 }
                 catch (Exception ex)
                 {
                     s.State = "erro";
-                    s.Message = "Falha ao converter: " + ex.Message + ". Arquivo: " + s.Mpp;
+                    s.Message = "Falha ao converter: " + Describe(ex) + ". Arquivo: " + s.Mpp;
                     return;
                 }
             }
