@@ -59,13 +59,20 @@ namespace GoSipalSync
                 tray = new NotifyIcon
                 {
                     Icon = SystemIcons.Application,
-                    Text = "Go! Sipal - Sync App (" + Protocol + ")",
+                    Text = "Go! Sipal - Sync App (" + AppVersion() + ")",
                     ContextMenuStrip = menu,
                     Visible = true
                 };
                 Application.Run();
                 tray.Visible = false;
             }
+        }
+
+        static string AppVersion()
+        {
+            Version v;
+            if (!Version.TryParse(Application.ProductVersion, out v)) return Protocol;
+            return v.Major + "." + v.Minor + "." + v.Build;
         }
 
         // ---------- inicialização com o Windows ----------
