@@ -272,6 +272,33 @@ namespace GoSipalSync
         static object CallNamed(object o, string name, object[] args, string[] names)
         { return o.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, o, args, null, null, names); }
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        const int SW_MAXIMIZE = 3;
+
+        // Maximiza o Project (o que também o traz de volta se a janela ficou fora da tela, por exemplo
+        // num monitor desconectado) e o põe em primeiro plano.
+        static void ShowProject(object app)
+        {
+            bool maximized = false;
+            try { Call(app, "AppMaximize"); maximized = true; } catch { }
+            foreach (var p in Process.GetProcessesByName("WINPROJ"))
+            {
+                IntPtr h = p.MainWindowHandle;
+                if (h == IntPtr.Zero) continue;
+                if (!maximized) ShowWindow(h, SW_MAXIMIZE);
+                if (!SetForegroundWindow(h) || GetForegroundWindow() != h)
+                {
+                    // o Windows só deixa trocar o primeiro plano depois de uma entrada de teclado: um ALT solto basta
+                    keybd_event(0x12, 0, 0, UIntPtr.Zero);
+                    keybd_event(0x12, 0, 2, UIntPtr.Zero);
+                    SetForegroundWindow(h);
+                }
+            }
+        }
+
         static object ActiveApp()
         {
             try { return System.Runtime.InteropServices.Marshal.GetActiveObject("MSProject.Application"); }
@@ -372,6 +399,7 @@ namespace GoSipalSync
                 try { SaveAs(app, mpp, "MSProject.MPP"); }
                 catch (Exception ex) { throw new Exception("salvar o .mpp: " + Describe(ex)); }
             });
+            try { ShowProject(app); } catch { } // só visual: não pode derrubar a sessão
             Sessions[id] = new Session { Dir = dir, Mpp = mpp, App = app, Stamp = File.GetLastWriteTimeUtc(mpp) };
             return id;
         }
