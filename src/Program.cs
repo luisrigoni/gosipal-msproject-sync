@@ -20,6 +20,11 @@ namespace GoSipalSync
         const int Port = 8765;
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string RunName = "GoSipalSync";
+        const string ProtoName = "gosipal-msp";
+        static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(10);
+        static readonly TimeSpan KeepResult = TimeSpan.FromHours(12);
+        static readonly object Gate = new object();
+        static long lastActivityTicks = DateTime.UtcNow.Ticks;
 
         static readonly string Root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GoSipalMSProject");
@@ -32,7 +37,8 @@ namespace GoSipalSync
             public string Dir, Mpp, State = "aberto", Message = "";
             public dynamic App;
             public DateTime Stamp;
-            public bool Changed;
+            public DateTime Created = DateTime.UtcNow;
+            public bool Changed, Delivered;
         }
 
         [STAThread]
@@ -44,18 +50,20 @@ namespace GoSipalSync
                 if (!first) return;
                 Directory.CreateDirectory(Root);
                 Cleanup();
-                EnsureAutostart();
+                RemoveAutostart();
+                RegisterProtocol();
 
                 var th = new Thread(Serve) { IsBackground = true, Name = "http" };
                 th.SetApartmentState(ApartmentState.STA); // COM do Project
                 th.Start();
 
+                var wd = new Thread(Watchdog) { IsBackground = true, Name = "vigia" };
+                wd.SetApartmentState(ApartmentState.STA); // conversão usa COM do Project
+                wd.Start();
+
                 var menu = new ContextMenuStrip();
-                var auto = new ToolStripMenuItem("Iniciar com o Windows") { Checked = IsAutostart(), CheckOnClick = true };
-                auto.CheckedChanged += (s, e) => SetAutostart(auto.Checked);
-                menu.Items.Add(auto);
                 menu.Items.Add("Abrir pasta das sessões", null, (s, e) => Process.Start("explorer.exe", Root));
-                menu.Items.Add("Sair", null, (s, e) => { StopListener(); Application.Exit(); });
+                menu.Items.Add("Sair", null, (s, e) => ExitApp());
                 tray = new NotifyIcon
                 {
                     Icon = SystemIcons.Application,
@@ -87,25 +95,65 @@ namespace GoSipalSync
                 if (Path.GetFileName(f).IndexOf("Sync App", StringComparison.OrdinalIgnoreCase) >= 0) return "\"" + f + "\"";
             return "\"" + Application.ExecutablePath + "\"";
         }
-        static bool IsAutostart()
+        // O app não inicia mais com o Windows: o navegador o chama pelo protocolo gosipal-msp://
+        // e ele se encerra sozinho quando fica ocioso.
+        static void RemoveAutostart()
         {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null;
+            try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue(RunName, false); }
+            catch { }
         }
-        static void SetAutostart(bool on)
+
+        static void RegisterProtocol()
         {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            try
             {
-                if (k == null) return;
-                if (on) k.SetValue(RunName, LaunchTarget()); else k.DeleteValue(RunName, false);
+                string target = LaunchTarget();
+                string cmd = target.EndsWith(".appref-ms\"", StringComparison.OrdinalIgnoreCase) ? "explorer.exe " + target : target;
+                using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + ProtoName))
+                {
+                    k.SetValue("", "URL:Go! Sipal Sync App");
+                    k.SetValue("URL Protocol", "");
+                    using (var c = k.CreateSubKey(@"shell\open\command")) c.SetValue("", cmd);
+                }
             }
+            catch { }
         }
-        static void EnsureAutostart()
+
+        static void ExitApp()
         {
-            // primeira execução liga; depois respeita a escolha do usuário
-            string flag = Path.Combine(Root, ".autostart-set");
-            if (File.Exists(flag)) { if (IsAutostart()) SetAutostart(true); return; }
-            SetAutostart(true);
-            File.WriteAllText(flag, "1");
+            try { tray.Visible = false; } catch { }
+            StopListener();
+            Application.Exit();
+        }
+
+        static bool Finished(Session s)
+        {
+            if (DateTime.UtcNow - s.Created > KeepResult) return true;
+            if (s.State == "erro") return true;
+            return s.State == "fechado" && (!s.Changed || s.Delivered);
+        }
+
+        // A cada 30 s: converte sessões cujo Project já foi fechado (mesmo com a página fechada)
+        // e encerra o app se estiver ocioso e sem resultados pendentes de entrega.
+        static void Watchdog()
+        {
+            while (true)
+            {
+                Thread.Sleep(30000);
+                try
+                {
+                    lock (Gate)
+                    {
+                        if (Process.GetProcessesByName("WINPROJ").Length == 0)
+                            foreach (var s in new List<Session>(Sessions.Values)) Update(s);
+                        var idle = DateTime.UtcNow - new DateTime(Interlocked.Read(ref lastActivityTicks), DateTimeKind.Utc);
+                        bool pending = false;
+                        foreach (var s in Sessions.Values) if (!Finished(s)) { pending = true; break; }
+                        if (idle > IdleLimit && !pending) { ExitApp(); return; }
+                    }
+                }
+                catch { }
+            }
         }
 
         static void Cleanup()
@@ -143,6 +191,7 @@ namespace GoSipalSync
 
         static void Handle(HttpListenerContext ctx)
         {
+            Interlocked.Exchange(ref lastActivityTicks, DateTime.UtcNow.Ticks);
             var req = ctx.Request;
             string origin = req.Headers["Origin"];
             // Páginas web não enviam este cabeçalho sem CORS, que não é liberado aqui.
@@ -159,23 +208,25 @@ namespace GoSipalSync
             else if (path == "/quit" && req.HttpMethod == "POST")
             {
                 Send(ctx, 200, "ok");
-                StopListener();
-                Application.Exit();
+                ExitApp();
             }
             else if (path == "/open" && req.HttpMethod == "POST")
             {
                 string xml;
                 using (var r = new StreamReader(req.InputStream, Encoding.UTF8)) xml = r.ReadToEnd();
-                Send(ctx, 200, "{\"id\":\"" + OpenSession(xml) + "\"}");
+                { string newId; lock (Gate) newId = OpenSession(xml); Send(ctx, 200, "{\"id\":\"" + newId + "\"}"); }
             }
             else if (path == "/status" && s != null)
             {
-                Update(s);
+                lock (Gate) Update(s);
                 Send(ctx, 200, "{\"state\":\"" + s.State + "\",\"changed\":" + (s.Changed ? "true" : "false") +
                     ",\"message\":\"" + Esc(s.Message) + "\"}");
             }
             else if (path == "/result" && s != null)
+            {
                 Send(ctx, 200, File.ReadAllText(Path.Combine(s.Dir, "saida.xml"), Encoding.UTF8));
+                s.Delivered = true;
+            }
             else Send(ctx, 404, "não encontrado");
         }
 
