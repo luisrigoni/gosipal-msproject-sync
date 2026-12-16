@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Go! Sipal - Cronograma no MS Project
 // @namespace    go.sipal.com.br
-// @version      1.5.0
+// @version      1.5.1
 // @description  Abre o cronograma no MS Project e importa as edições, com revisão antes de gravar
 // @match        https://go.sipal.com.br/*
 // @grant        GM_xmlhttpRequest
@@ -53,13 +53,18 @@
     const xuid = new Map(tasks.map((t, i) => [String(t.uid), i + 1]));
     const ruid = new Map(people.map((p, i) => [String(p._id), i + 1]));
     const tag = (n, v) => `<${n}>${esc(v)}</${n}>`;
+    const hm = min => `PT${Math.floor(min / 60)}H${min % 60}M0S`;
+    const info = []; // dados de cada tarefa usados também nas atribuições
     const rows = tasks.map((t, i) => {
       const level = Number(t.level ?? 1) - levelBase + 1;
       const s = day(t.startDate), e = day(t.endDate);
       const mile = !t.isGroup && Number(t.duration) === 0 && s && s === e;
       const start = s ? `${s}T08:00:00` : '';
       const finish = e ? `${e}T${mile ? '08' : '17'}:00:00` : '';
-      const dur = `PT${(mile ? 0 : Number(t.duration) || bizDays(s, e)) * 8}H0M0S`;
+      const durMin = (mile ? 0 : Number(t.duration) || bizDays(s, e)) * 480;
+      const dur = hm(durMin);
+      const pct = Math.min(100, Math.max(0, Math.round(Number(t.progress) || 0)));
+      info[i] = { start, finish, durMin: s && e ? durMin : 0, pct };
       let x = tag('UID', i + 1) + tag('ID', i + 1) + tag('Name', t.name) + tag('Active', 1) +
         tag('Manual', t.isGroup ? 0 : 1) + tag('IsNull', 0) + tag('OutlineLevel', level);
       if (start) x += tag('Start', start);
@@ -71,7 +76,16 @@
         if (s && e) x += tag('ManualDuration', dur);
       }
       x += tag('DurationFormat', 7) + tag('Milestone', mile ? 1 : 0) + tag('Summary', t.isGroup ? 1 : 0);
-      if (!t.isGroup) x += tag('PercentComplete', Math.round(Number(t.progress) || 0));
+      if (!t.isGroup) {
+        x += tag('PercentComplete', pct);
+        // sem os reais o Project zera o % das tarefas sem recurso
+        if (pct > 0 && start && s && e) {
+          const done = Math.round(durMin * pct / 100);
+          x += tag('ActualStart', start);
+          if (pct === 100 && finish) x += tag('ActualFinish', finish);
+          x += tag('ActualDuration', hm(done)) + tag('RemainingDuration', hm(durMin - done));
+        }
+      }
       if (t.notes) x += tag('Notes', t.notes);
       for (const p of predList(t.predecessors)) {
         if (xuid.has(p)) x += `<PredecessorLink>${tag('PredecessorUID', xuid.get(p))}<Type>1</Type></PredecessorLink>`;
@@ -88,14 +102,25 @@
     const resources = people.map((p, i) =>
       `<Resource>${tag('UID', i + 1)}${tag('ID', i + 1)}${tag('Name', resName(p, people))}<Type>1</Type></Resource>`).join('\n');
     let a = 0;
-    const assigns = tasks.map((t, i) => !t.isGroup && ruid.has(String(t.responsibleId)) ?
-      `<Assignment>${tag('UID', ++a)}${tag('TaskUID', i + 1)}${tag('ResourceUID', ruid.get(String(t.responsibleId)))}<Units>1</Units></Assignment>` : '').join('');
+    // Atribuição sem Work/Start/Finish faz o Project recalcular a tarefa manual com duração 0,
+    // e sem ActualWork o % concluído é zerado. Trabalho = duração (1 recurso a 100%).
+    const assigns = tasks.map((t, i) => {
+      if (t.isGroup || !ruid.has(String(t.responsibleId))) return '';
+      const { start, finish, durMin, pct } = info[i];
+      const done = Math.round(durMin * pct / 100);
+      let x = tag('UID', ++a) + tag('TaskUID', i + 1) + tag('ResourceUID', ruid.get(String(t.responsibleId))) +
+        tag('PercentWorkComplete', pct) + tag('ActualWork', hm(done));
+      if (finish) x += tag('Finish', finish);
+      x += tag('RemainingWork', hm(durMin - done));
+      if (start) x += tag('Start', start);
+      return `<Assignment>${x}<Units>1</Units>${tag('Work', hm(durMin))}</Assignment>`;
+    }).join('');
     const first = tasks.map(t => day(t.startDate)).filter(Boolean).sort()[0] || new Date().toISOString().slice(0, 10);
     const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Project xmlns="http://schemas.microsoft.com/project">
 <SaveVersion>14</SaveVersion>${tag('Title', code)}<ScheduleFromStart>1</ScheduleFromStart><StartDate>${first}T08:00:00</StartDate>
 <CalendarUID>1</CalendarUID><DefaultStartTime>08:00:00</DefaultStartTime><DefaultFinishTime>17:00:00</DefaultFinishTime>
-<MinutesPerDay>480</MinutesPerDay><MinutesPerWeek>2400</MinutesPerWeek><DaysPerMonth>20</DaysPerMonth><NewTasksAreManual>1</NewTasksAreManual>
+<MinutesPerDay>480</MinutesPerDay><MinutesPerWeek>2400</MinutesPerWeek><DaysPerMonth>20</DaysPerMonth><NewTasksAreManual>1</NewTasksAreManual><ProjectExternallyEdited>0</ProjectExternallyEdited>
 <ExtendedAttributes><ExtendedAttribute><FieldID>${F_UID}</FieldID><FieldName>Text1</FieldName><Alias>ID GoSipal</Alias></ExtendedAttribute><ExtendedAttribute><FieldID>${F_STATUS}</FieldID><FieldName>Text2</FieldName><Alias>Status GoSipal</Alias></ExtendedAttribute></ExtendedAttributes>
 <Calendars><Calendar><UID>1</UID><Name>Padrão</Name><IsBaseCalendar>1</IsBaseCalendar><WeekDays>${weekDays}</WeekDays></Calendar></Calendars>
 <Tasks>
