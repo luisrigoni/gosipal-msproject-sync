@@ -257,8 +257,15 @@ namespace GoSipalSync
         {
             Type t = Type.GetTypeFromProgID("MSProject.Application");
             if (t == null) throw new Exception("MS Project não está instalado.");
-            dynamic app = Activator.CreateInstance(t);
-            app.Visible = true;
+            dynamic app = null;
+            // prefere o Project já aberto; só cria uma instância nova se não houver
+            try { app = System.Runtime.InteropServices.Marshal.GetActiveObject("MSProject.Application"); } catch { }
+            if (app == null)
+            {
+                try { app = Activator.CreateInstance(t); }
+                catch (Exception ex) { throw new Exception("criar instância COM: " + Describe(ex)); }
+            }
+            try { app.Visible = true; } catch { } // algumas versões não aceitam; a janela já abre sozinha
             return app;
         }
 
