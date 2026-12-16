@@ -70,6 +70,11 @@ jobs:
           & $mage -Sign $dep -CertFile $cert -Password $pw
           if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
 
+          Write-Host "--- diagnóstico de identidade ---"
+          Select-String -Path $app -Pattern 'assemblyIdentity|dependentAssembly|entryPoint' | ForEach-Object { $_.Line.Trim() }
+          [Reflection.AssemblyName]::GetAssemblyName((Join-Path $vdir 'GoSipalSync.exe')).FullName
+          Get-ChildItem $vdir | Format-Table Name, Length
+
           Remove-Item $cert -Force
           Get-ChildItem site -Recurse -File | Format-Table FullName, Length
           Get-Content $dep -TotalCount 40
