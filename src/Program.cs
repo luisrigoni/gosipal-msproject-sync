@@ -307,6 +307,25 @@ namespace GoSipalSync
                 try { app.FileOpen(input); opened = true; }
                 catch (Exception ex) { errs.Add("FileOpen: " + Describe(ex)); }
             }
+            if (!opened)
+            {
+                // IDispatch direto, sem o binder dinâmico
+                try
+                {
+                    ((object)app).GetType().InvokeMember("FileOpenEx",
+                        System.Reflection.BindingFlags.InvokeMethod, null, (object)app,
+                        new object[] { input, "MSProject.XML" }, null, null, new[] { "Name", "FormatID" });
+                    opened = true;
+                }
+                catch (Exception ex) { errs.Add("IDispatch: " + Describe(ex)); }
+            }
+            if (!opened)
+            {
+                string probe;
+                try { probe = "Project " + (string)app.Version + " build " + (string)app.Build + ", Projects=" + (int)app.Projects.Count; }
+                catch (Exception ex) { probe = "sonda: " + Describe(ex); }
+                errs.Add(probe);
+            }
             if (!opened) throw new Exception("abrir o XML no Project falhou. " + string.Join(" | ", errs));
             try { SaveAs(app, mpp, "MSProject.MPP"); }
             catch (Exception ex) { throw new Exception("salvar o .mpp: " + Describe(ex)); }
