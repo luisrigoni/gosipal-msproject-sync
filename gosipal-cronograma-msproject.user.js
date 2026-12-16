@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Go! Sipal - Cronograma no MS Project
 // @namespace    go.sipal.com.br
-// @version      1.4.0
+// @version      1.5.0
 // @description  Abre o cronograma no MS Project e importa as edições, com revisão antes de gravar
 // @match        https://go.sipal.com.br/*
 // @grant        GM_xmlhttpRequest
@@ -382,6 +382,21 @@ ${resources}
     onerror: () => fail(new Error('offline')), ontimeout: () => fail(new Error('O Sync App não respondeu.')),
   }));
 
+  // O Sync App não fica residente: o protocolo gosipal-msp:// o inicia e ele se encerra sozinho quando ocioso.
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  async function ensureApp() {
+    const ping = async () => (await helper('GET', '/ping', undefined, 1500)).trim();
+    try { return await ping(); } catch (e) { /* app fechado: tenta acordar */ }
+    say('Iniciando o Sync App…');
+    const a = el('a', { href: 'gosipal-msp://start', style: 'display:none' });
+    document.body.append(a); a.click(); a.remove();
+    for (let i = 0; i < 40; i++) {
+      await sleep(700);
+      try { return await ping(); } catch (e) { /* ainda subindo */ }
+    }
+    return null;
+  }
+
   /* ---------- sessão ---------- */
   const key = c => 'tm-msp-session:' + c;
   const load = c => JSON.parse(localStorage.getItem(key(c)) || 'null');
@@ -467,8 +482,8 @@ ${resources}
         reason ? el('p', { textContent: '⚠ ' + reason, style: 'color:#fbbf24;margin-bottom:8px' }) : '',
         el('ol', { style: 'padding-left:18px;margin-bottom:10px' },
           el('li', { textContent: 'Clique em "Baixar instalador" e abra o arquivo GoSipalSync.application (no Edge, o próprio navegador abre o instalador).' }),
-          el('li', { textContent: 'Confirme a instalação. O app fica na bandeja do Windows e inicia com o Windows.' }),
-          el('li', { textContent: 'Volte aqui e clique em "Abrir no Project".' })),
+          el('li', { textContent: 'Confirme a instalação. O app abre uma vez (ícone na bandeja) e registra o protocolo gosipal-msp://.' }),
+          el('li', { textContent: 'Volte aqui e clique em "Abrir no Project": o app inicia sozinho e fecha quando fica ocioso. Na primeira vez, permita o navegador abrir o aplicativo.' })),
         el('p', { textContent: 'O certificado é autoassinado: o Windows/antivírus pode mostrar um aviso de editor desconhecido. Se o antivírus bloquear, peça à TI para liberar o app.', style: 'color:#94a3b8;margin-bottom:10px' }),
         el('div', { style: 'display:flex;gap:8px;justify-content:flex-end' }, button('Fechar', () => dlg.remove()),
           button('Baixar instalador', () => { window.open(INSTALL_URL, '_blank'); }, true))));
@@ -490,16 +505,15 @@ ${resources}
         return await review(c, await helper('GET', '/result?id=' + id));
       }
     } catch (e) {
-      if (e.message === 'offline') say('⚠ O Sync App parou de responder. Abra-o de novo e clique em "Abrir no Project" para retomar.');
+      if (e.message === 'offline') say('⚠ O Sync App foi encerrado. Clique em "Abrir no Project" para retomar.');
       else { localStorage.removeItem(pendKey(c)); say('⚠ ' + e.message); }
     } finally { watching.delete(id); }
   }
 
   async function openInProject() {
     const c = code();
-    let version;
-    try { version = (await helper('GET', '/ping', undefined, 3000)).trim(); }
-    catch (e) { return installDialog(); }
+    const version = await ensureApp();
+    if (!version) return installDialog('Não consegui iniciar o Sync App. Se o navegador perguntou se pode abrir o aplicativo, permita (marque "sempre permitir"). Se ainda não instalou, instale abaixo; logo após instalar, o app abre uma vez e registra o protocolo.');
     if (version !== APP_PROTOCOL) return installDialog(`O Sync App instalado usa o protocolo ${version}; este script espera ${APP_PROTOCOL}. Reinstale ou atualize o app.`);
     const xml = await exportSchedule(c);
     const { id } = JSON.parse(await helper('POST', '/open', xml));
