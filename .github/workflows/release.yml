@@ -64,7 +64,7 @@ jobs:
 
           & $mage -New Deployment -ToFile $dep -Name "GoSipalSync" -Version $ver -Processor msil `
                   -AppManifest $app -AppCodeBase "$site/app/v1.0.$n/GoSipalSync.exe.manifest" `
-                  -Install true -Publisher "Sipal" -ProviderUrl "$site/GoSipalSync.application" `
+                  -Install true -Publisher "Sipal" -Product "Go! Sipal - Sync App (1.0.$n)" -ProviderUrl "$site/GoSipalSync.application" `
                   -Algorithm sha256RSA
           if ($LASTEXITCODE -ne 0) { throw "mage (deployment) falhou" }
           & $mage -Sign $dep -CertFile $cert -Password $pw
