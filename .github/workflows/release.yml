@@ -1,0 +1,77 @@
+name: release
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/**']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar
+        shell: pwsh
+        run: |
+          $ver = "1.0.${{ github.run_number }}.0"
+          dotnet publish src/GoSipalSync.csproj -c Release -o out "-p:Version=$ver" "-p:AssemblyVersion=$ver" "-p:FileVersion=$ver"
+          if ($LASTEXITCODE -ne 0) { throw "build falhou" }
+          Get-ChildItem out -File | Where-Object { $_.Extension -in '.pdb' } | Remove-Item
+          Get-ChildItem out | Format-Table Name, Length
+
+      - name: Gerar e assinar os manifestos ClickOnce
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.SIGNING_PFX_B64 }}
+          PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $ver  = "1.0.${{ github.run_number }}.0"
+          $tag  = "v1.0.${{ github.run_number }}"
+          $base = "https://github.com/${{ github.repository }}/releases"
+          $mage = (Get-ChildItem "C:\Program Files (x86)\Microsoft SDKs" -Recurse -Filter mage.exe -ErrorAction SilentlyContinue |
+                   Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $mage) { throw "mage.exe não encontrado" }
+          Write-Host "mage: $mage"
+          $out  = Join-Path $pwd 'out'
+          $cert = Join-Path $pwd 'gosipal-sync.pfx'
+          $pw   = $env:PFX_PASSWORD
+          if ($env:PFX_B64) {
+            [IO.File]::WriteAllBytes($cert, [Convert]::FromBase64String($env:PFX_B64))
+          } else {
+            Write-Warning "Segredo SIGNING_PFX_B64 ausente: certificado novo neste build (atualizações automáticas só funcionam com certificado fixo)."
+            $pw = [guid]::NewGuid().ToString('N')
+            $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Sipal Go Sipal Sync App' -KeyExportPolicy Exportable `
+                   -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
+            Export-PfxCertificate -Cert $c -FilePath $cert -Password (ConvertTo-SecureString $pw -AsPlainText -Force) | Out-Null
+          }
+          $app  = Join-Path $out 'GoSipalSync.exe.manifest'
+          $dep  = Join-Path $out 'GoSipalSync.application'
+
+          & $mage -New Application -ToFile $app -Name "Go! Sipal - Sync App" -Version $ver -Processor msil `
+                  -FromDirectory $out -TrustLevel FullTrust -Algorithm sha256RSA
+          if ($LASTEXITCODE -ne 0) { throw "mage (application) falhou" }
+          & $mage -Sign $app -CertFile $cert -Password $pw
+          if ($LASTEXITCODE -ne 0) { throw "assinatura do application manifest falhou" }
+
+          # Os anexos de um release são planos: o manifesto fica no mesmo endereço dos arquivos da versão.
+          & $mage -New Deployment -ToFile $dep -Name "Go! Sipal - Sync App" -Version $ver -Processor msil `
+                  -AppManifest $app -AppCodeBase "$base/download/$tag/GoSipalSync.exe.manifest" `
+                  -Install true -Publisher "Sipal" -ProviderUrl "$base/latest/download/GoSipalSync.application" `
+                  -Algorithm sha256RSA
+          if ($LASTEXITCODE -ne 0) { throw "mage (deployment) falhou" }
+          & $mage -Sign $dep -CertFile $cert -Password $pw
+          if ($LASTEXITCODE -ne 0) { throw "assinatura do deployment manifest falhou" }
+
+          Get-Content $dep -TotalCount 40
+
+      - name: Publicar o release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v1.0.${{ github.run_number }}"
+          $files = Get-ChildItem out -File | ForEach-Object { $_.FullName }
+          gh release create $tag @files --title "Sync App $tag" --notes "Build automático ${{ github.sha }}" --latest
+          if ($LASTEXITCODE -ne 0) { throw "release falhou" }
