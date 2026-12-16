@@ -210,6 +210,13 @@ namespace GoSipalSync
             app.FileSaveAs(path, m, m, m, m, m, m, m, m, format);
         }
 
+        static string Describe(Exception ex)
+        {
+            Exception b = ex;
+            while (b.InnerException != null) b = b.InnerException;
+            return b.GetType().Name + " 0x" + b.HResult.ToString("X8") + " " + b.Message;
+        }
+
         static string OpenSession(string xml)
         {
             string id = Guid.NewGuid().ToString("N");
@@ -218,9 +225,26 @@ namespace GoSipalSync
             string input = Path.Combine(dir, "entrada.xml");
             string mpp = Path.Combine(dir, "cronograma-" + id.Substring(0, 6) + ".mpp");
             File.WriteAllText(input, xml, new UTF8Encoding(false));
-            dynamic app = GetApp();
-            app.FileOpenEx(input);
-            SaveAs(app, mpp, "MSProject.MPP");
+            dynamic app;
+            try { app = GetApp(); }
+            catch (Exception ex) { throw new Exception("iniciar o Project: " + Describe(ex)); }
+            var errs = new System.Collections.Generic.List<string>();
+            bool opened = false;
+            try { app.FileOpenEx(Name: input, FormatID: "MSProject.XML"); opened = true; }
+            catch (Exception ex) { errs.Add("FileOpenEx(XML): " + Describe(ex)); }
+            if (!opened)
+            {
+                try { app.FileOpenEx(input); opened = true; }
+                catch (Exception ex) { errs.Add("FileOpenEx: " + Describe(ex)); }
+            }
+            if (!opened)
+            {
+                try { app.FileOpen(input); opened = true; }
+                catch (Exception ex) { errs.Add("FileOpen: " + Describe(ex)); }
+            }
+            if (!opened) throw new Exception("abrir o XML no Project falhou. " + string.Join(" | ", errs));
+            try { SaveAs(app, mpp, "MSProject.MPP"); }
+            catch (Exception ex) { throw new Exception("salvar o .mpp: " + Describe(ex)); }
             Sessions[id] = new Session { Dir = dir, Mpp = mpp, App = app, Stamp = File.GetLastWriteTimeUtc(mpp) };
             return id;
         }
