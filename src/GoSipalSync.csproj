@@ -12,4 +12,7 @@
     <Company>Sipal</Company>
     <Product>Go! Sipal - Sync App</Product>
   </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Microsoft.CSharp" />
+  </ItemGroup>
 </Project>
