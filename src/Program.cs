@@ -1,0 +1,271 @@
+// Sync App do userscript "Go! Sipal - Cronograma no MS Project".
+// Fica na bandeja, escuta só em localhost:8765 e controla o MS Project por COM.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace GoSipalSync
+{
+    static class Program
+    {
+        // Versão do protocolo falada com o userscript (ele exige igualdade); independe da versão do assembly.
+        public const string Protocol = "1.1.0";
+        const int Port = 8765;
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunName = "GoSipalSync";
+
+        static readonly string Root = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GoSipalMSProject");
+        static readonly Dictionary<string, Session> Sessions = new Dictionary<string, Session>();
+        static HttpListener listener;
+        static NotifyIcon tray;
+
+        class Session
+        {
+            public string Dir, Mpp, State = "aberto", Message = "";
+            public dynamic App;
+            public DateTime Stamp;
+            public bool Changed;
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            bool first;
+            using (var mutex = new Mutex(true, "GoSipalMSProjectSync", out first))
+            {
+                if (!first) return;
+                Directory.CreateDirectory(Root);
+                Cleanup();
+                EnsureAutostart();
+
+                var th = new Thread(Serve) { IsBackground = true, Name = "http" };
+                th.SetApartmentState(ApartmentState.STA); // COM do Project
+                th.Start();
+
+                var menu = new ContextMenuStrip();
+                var auto = new ToolStripMenuItem("Iniciar com o Windows") { Checked = IsAutostart(), CheckOnClick = true };
+                auto.CheckedChanged += (s, e) => SetAutostart(auto.Checked);
+                menu.Items.Add(auto);
+                menu.Items.Add("Abrir pasta das sessões", null, (s, e) => Process.Start("explorer.exe", Root));
+                menu.Items.Add("Sair", null, (s, e) => { StopListener(); Application.Exit(); });
+                tray = new NotifyIcon
+                {
+                    Icon = SystemIcons.Application,
+                    Text = "Go! Sipal - Sync App (" + Protocol + ")",
+                    ContextMenuStrip = menu,
+                    Visible = true
+                };
+                Application.Run();
+                tray.Visible = false;
+            }
+        }
+
+        // ---------- inicialização com o Windows ----------
+        static string LaunchTarget()
+        {
+            // ClickOnce: o exe muda de pasta a cada versão; o atalho .appref-ms é estável.
+            string apps = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+            string appref = Path.Combine(apps, "Sipal", "Go! Sipal - Sync App.appref-ms");
+            if (File.Exists(appref)) return "\"" + appref + "\"";
+            string[] found = Directory.Exists(apps) ? Directory.GetFiles(apps, "*.appref-ms", SearchOption.AllDirectories) : new string[0];
+            foreach (var f in found)
+                if (Path.GetFileName(f).IndexOf("Sync App", StringComparison.OrdinalIgnoreCase) >= 0) return "\"" + f + "\"";
+            return "\"" + Application.ExecutablePath + "\"";
+        }
+        static bool IsAutostart()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null;
+        }
+        static void SetAutostart(bool on)
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (k == null) return;
+                if (on) k.SetValue(RunName, LaunchTarget()); else k.DeleteValue(RunName, false);
+            }
+        }
+        static void EnsureAutostart()
+        {
+            // primeira execução liga; depois respeita a escolha do usuário
+            string flag = Path.Combine(Root, ".autostart-set");
+            if (File.Exists(flag)) { if (IsAutostart()) SetAutostart(true); return; }
+            SetAutostart(true);
+            File.WriteAllText(flag, "1");
+        }
+
+        static void Cleanup()
+        {
+            try
+            {
+                foreach (var d in new DirectoryInfo(Root).GetDirectories())
+                    if (d.LastWriteTime < DateTime.Now.AddDays(-15)) try { d.Delete(true); } catch { }
+            }
+            catch { }
+        }
+
+        // ---------- servidor HTTP ----------
+        static void StopListener() { try { listener.Stop(); } catch { } }
+
+        static void Serve()
+        {
+            listener = new HttpListener();
+            listener.Prefixes.Add("http://localhost:" + Port + "/");
+            try { listener.Start(); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Não foi possível escutar em localhost:" + Port + ".\n" + ex.Message, "Go! Sipal - Sync App");
+                Application.Exit();
+                return;
+            }
+            while (listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try { ctx = listener.GetContext(); } catch { break; }
+                try { Handle(ctx); }
+                catch (Exception ex) { try { Send(ctx, 500, "App de apoio: " + ex.Message); } catch { } }
+            }
+        }
+
+        static void Handle(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            string origin = req.Headers["Origin"];
+            // Páginas web não enviam este cabeçalho sem CORS, que não é liberado aqui.
+            if (req.Headers["X-GoSipal-MSP"] != "1" ||
+                (!string.IsNullOrEmpty(origin) && origin != "https://go.sipal.com.br" && origin.IndexOf("-extension://", StringComparison.Ordinal) < 0))
+            { Send(ctx, 403, "negado"); return; }
+
+            string path = req.Url.AbsolutePath;
+            string sid = req.QueryString["id"];
+            Session s = null;
+            if (!string.IsNullOrEmpty(sid)) Sessions.TryGetValue(sid, out s);
+
+            if (path == "/ping") Send(ctx, 200, Protocol);
+            else if (path == "/quit" && req.HttpMethod == "POST")
+            {
+                Send(ctx, 200, "ok");
+                StopListener();
+                Application.Exit();
+            }
+            else if (path == "/open" && req.HttpMethod == "POST")
+            {
+                string xml;
+                using (var r = new StreamReader(req.InputStream, Encoding.UTF8)) xml = r.ReadToEnd();
+                Send(ctx, 200, "{\"id\":\"" + OpenSession(xml) + "\"}");
+            }
+            else if (path == "/status" && s != null)
+            {
+                Update(s);
+                Send(ctx, 200, "{\"state\":\"" + s.State + "\",\"changed\":" + (s.Changed ? "true" : "false") +
+                    ",\"message\":\"" + Esc(s.Message) + "\"}");
+            }
+            else if (path == "/result" && s != null)
+                Send(ctx, 200, File.ReadAllText(Path.Combine(s.Dir, "saida.xml"), Encoding.UTF8));
+            else Send(ctx, 404, "não encontrado");
+        }
+
+        static string Esc(string t)
+        {
+            var b = new StringBuilder();
+            foreach (char c in t ?? "")
+            {
+                if (c == '"' || c == '\\') b.Append('\\').Append(c);
+                else if (c < 32) b.Append("\\u").Append(((int)c).ToString("x4"));
+                else b.Append(c);
+            }
+            return b.ToString();
+        }
+
+        static void Send(HttpListenerContext ctx, int code, string text)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            ctx.Response.StatusCode = code;
+            ctx.Response.ContentType = "text/plain; charset=utf-8";
+            ctx.Response.ContentLength64 = bytes.Length;
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+            ctx.Response.Close();
+        }
+
+        // ---------- MS Project (COM) ----------
+        static dynamic GetApp()
+        {
+            Type t = Type.GetTypeFromProgID("MSProject.Application");
+            if (t == null) throw new Exception("MS Project não está instalado.");
+            dynamic app = Activator.CreateInstance(t);
+            app.Visible = true;
+            return app;
+        }
+
+        static void SaveAs(dynamic app, string path, string format)
+        {
+            object m = Type.Missing;
+            app.FileSaveAs(path, m, m, m, m, m, m, m, m, format);
+        }
+
+        static string OpenSession(string xml)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            string dir = Path.Combine(Root, id);
+            Directory.CreateDirectory(dir);
+            string input = Path.Combine(dir, "entrada.xml");
+            string mpp = Path.Combine(dir, "cronograma-" + id.Substring(0, 6) + ".mpp");
+            File.WriteAllText(input, xml, new UTF8Encoding(false));
+            dynamic app = GetApp();
+            app.FileOpenEx(input);
+            SaveAs(app, mpp, "MSProject.MPP");
+            Sessions[id] = new Session { Dir = dir, Mpp = mpp, App = app, Stamp = File.GetLastWriteTimeUtc(mpp) };
+            return id;
+        }
+
+        static bool IsOpen(Session s)
+        {
+            if (Process.GetProcessesByName("WINPROJ").Length == 0) return false;
+            try
+            {
+                int n = s.App.Projects.Count;
+                for (int i = 1; i <= n; i++)
+                    if (string.Equals((string)s.App.Projects.Item(i).FullName, s.Mpp, StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+            catch { return true; } // Project ocupado (célula em edição ou caixa de diálogo)
+        }
+
+        static void Update(Session s)
+        {
+            if (s.State != "aberto" || IsOpen(s)) return;
+            s.Changed = File.GetLastWriteTimeUtc(s.Mpp) != s.Stamp;
+            if (s.Changed)
+            {
+                try
+                {
+                    dynamic app = GetApp();
+                    object alerts = app.DisplayAlerts;
+                    app.DisplayAlerts = false;
+                    try
+                    {
+                        app.FileOpenEx(s.Mpp, true);
+                        SaveAs(app, Path.Combine(s.Dir, "saida.xml"), "MSProject.XML");
+                        app.FileCloseEx(0);
+                    }
+                    finally { app.DisplayAlerts = alerts; }
+                    if (app.Projects.Count == 0) app.Quit(0);
+                }
+                catch (Exception ex)
+                {
+                    s.State = "erro";
+                    s.Message = "Falha ao converter: " + ex.Message + ". Arquivo: " + s.Mpp;
+                    return;
+                }
+            }
+            s.State = "fechado";
+        }
+    }
+}
